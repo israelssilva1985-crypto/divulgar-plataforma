@@ -1,6 +1,8 @@
 import json
 import os
 import logging
+import threading
+from http.server import HTTPServer, BaseHTTPRequestHandler
 from typing import Optional
 import httpx
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
@@ -42,6 +44,34 @@ logging.basicConfig(
 FOTO, TEXTO, BOTAO_TEXTO, BOTAO_LINK = range(4)
 _CACHE_DADOS: Optional[dict] = None
 
+
+# ---------- SERVIDOR HTTP PARA O RENDER WEB SERVICE ----------
+
+class HealthCheckHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-type", "text/plain; charset=utf-8")
+        self.end_headers()
+        self.wfile.write(b"Bot Telegram ativo!")
+
+    def do_HEAD(self):
+        self.send_response(200)
+        self.send_header("Content-type", "text/plain; charset=utf-8")
+        self.end_headers()
+
+    def log_message(self, format, *args):
+        # Evita poluir os logs do Render a cada verificação de status
+        pass
+
+
+def iniciar_servidor_web():
+    porta = int(os.environ.get("PORT", 10000))
+    servidor = HTTPServer(("0.0.0.0", porta), HealthCheckHandler)
+    logging.info(f"Servidor HTTP iniciado na porta {porta}...")
+    servidor.serve_forever()
+
+
+# ---------- PERSISTÊNCIA NO GITHUB GIST ----------
 
 def _estrutura_padrao(dados: Optional[dict] = None) -> dict:
     base = dados if isinstance(dados, dict) else {}
@@ -477,6 +507,9 @@ async def testar(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 def main():
+    # Inicia o servidor HTTP em segundo plano para atender a porta do Render
+    threading.Thread(target=iniciar_servidor_web, daemon=True).start()
+
     app = Application.builder().token(TOKEN).build()
     somente_admin = filters.User(user_id=ADMIN_ID) & filters.ChatType.PRIVATE
 
@@ -510,7 +543,6 @@ def main():
     app.add_handler(ChatMemberHandler(detectar_grupo_ou_canal, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(CommandHandler("vincular", vincular_manual))
 
-    # Carrega os dados do Gist ao iniciar e retoma os disparos se estava ligado
     dados = carregar_dados(forcar_remoto=True)
     if dados["ativo"] and app.job_queue:
         agendar_disparos(app.job_queue, dados["intervalo"])
