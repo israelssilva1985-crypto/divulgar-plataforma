@@ -1,6 +1,8 @@
 import json
 import os
 import logging
+from typing import Optional
+import httpx
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.constants import ChatMemberStatus, ChatType, ParseMode
 from telegram.ext import (
@@ -16,12 +18,20 @@ from telegram.ext import (
 # ================= CONFIGURAÇÕES VIA AMBIENTE =================
 TOKEN = os.environ.get("TOKEN")
 ADMIN_ID_RAW = os.environ.get("ADMIN_ID")
-ARQUIVO_DADOS = os.environ.get("ARQUIVO_DADOS", "dados_bot.json")
+GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN")
+GIST_ID = os.environ.get("GIST_ID")
 
-if not TOKEN or not ADMIN_ID_RAW:
-    raise ValueError("Configure as variáveis de ambiente TOKEN e ADMIN_ID na hospedagem.")
+if not all([TOKEN, ADMIN_ID_RAW, GITHUB_TOKEN, GIST_ID]):
+    raise ValueError("Configure TOKEN, ADMIN_ID, GITHUB_TOKEN e GIST_ID nas variáveis de ambiente.")
 
 ADMIN_ID = int(ADMIN_ID_RAW)
+GIST_FILENAME = "dados_bot.json"
+GIST_API_URL = f"https://api.github.com/gists/{GIST_ID}"
+GIST_HEADERS = {
+    "Authorization": f"Bearer {GITHUB_TOKEN}",
+    "Accept": "application/vnd.github+json",
+    "X-GitHub-Api-Version": "2022-11-28",
+}
 # ==============================================================
 
 logging.basicConfig(
@@ -30,30 +40,61 @@ logging.basicConfig(
 )
 
 FOTO, TEXTO, BOTAO_TEXTO, BOTAO_LINK = range(4)
+_CACHE_DADOS: Optional[dict] = None
 
 
-def carregar_dados() -> dict:
-    if os.path.exists(ARQUIVO_DADOS):
-        with open(ARQUIVO_DADOS, "r", encoding="utf-8") as f:
-            dados = json.load(f)
-            dados.setdefault("fixar", True)
-            return dados
-    return {
-        "mensagens": [],
-        "destinos": {},
-        "indice": 0,
-        "intervalo": 60,
-        "ativo": False,
-        "fixar": True,
-    }
+def _estrutura_padrao(dados: Optional[dict] = None) -> dict:
+    base = dados if isinstance(dados, dict) else {}
+    base.setdefault("mensagens", [])
+    base.setdefault("destinos", {})
+    base.setdefault("indice", 0)
+    base.setdefault("intervalo", 60)
+    base.setdefault("ativo", False)
+    base.setdefault("fixar", True)
+    return base
+
+
+def carregar_dados(forcar_remoto: bool = False) -> dict:
+    global _CACHE_DADOS
+    if _CACHE_DADOS is not None and not forcar_remoto:
+        return _CACHE_DADOS
+
+    try:
+        resp = httpx.get(GIST_API_URL, headers=GIST_HEADERS, timeout=15.0)
+        resp.raise_for_status()
+        arquivos = resp.json().get("files", {})
+
+        arquivo_info = arquivos.get(GIST_FILENAME) or next(iter(arquivos.values()), None)
+        conteudo = arquivo_info.get("content", "{}") if arquivo_info else "{}"
+        dados_lidos = json.loads(conteudo)
+        _CACHE_DADOS = _estrutura_padrao(dados_lidos)
+        logging.info("Dados carregados com sucesso do GitHub Gist.")
+    except Exception as e:
+        logging.error(f"Erro ao carregar dados do Gist: {e}")
+        if _CACHE_DADOS is None:
+            _CACHE_DADOS = _estrutura_padrao()
+
+    return _CACHE_DADOS
 
 
 def salvar_dados(dados: dict) -> None:
-    pasta = os.path.dirname(ARQUIVO_DADOS)
-    if pasta:
-        os.makedirs(pasta, exist_ok=True)
-    with open(ARQUIVO_DADOS, "w", encoding="utf-8") as f:
-        json.dump(dados, f, ensure_ascii=False, indent=2)
+    global _CACHE_DADOS
+    _CACHE_DADOS = dados
+
+    payload = {
+        "files": {
+            GIST_FILENAME: {
+                "content": json.dumps(dados, ensure_ascii=False, indent=2)
+            }
+        }
+    }
+
+    try:
+        resp = httpx.patch(GIST_API_URL, headers=GIST_HEADERS, json=payload, timeout=15.0)
+        resp.raise_for_status()
+        logging.info("Backup salvo no GitHub Gist.")
+    except Exception as e:
+        logging.error(f"Erro ao salvar dados no Gist: {e}")
 
 
 # ---------- DETECÇÃO AUTOMÁTICA DE GRUPOS E CANAIS ----------
@@ -79,7 +120,7 @@ async def detectar_grupo_ou_canal(update: Update, context: ContextTypes.DEFAULT_
             await context.bot.send_message(
                 chat_id=ADMIN_ID,
                 text=(
-                    f"✅ Novo destino identificado e salvo:\n"
+                    f"✅ Novo destino identificado e salvo no Gist:\n"
                     f"<b>{titulo}</b>\n"
                     f"ID: <code>{chat_id_str}</code>"
                 ),
@@ -108,7 +149,7 @@ async def vincular_manual(update: Update, context: ContextTypes.DEFAULT_TYPE):
     dados = carregar_dados()
     dados["destinos"][str(chat.id)] = chat.title or "Grupo"
     salvar_dados(dados)
-    await update.message.reply_text("✅ Grupo vinculado para receber os disparos.")
+    await update.message.reply_text("✅ Grupo vinculado e salvo na nuvem.")
 
 
 # ---------- MOTOR DE DISPARO, ALTERNÂNCIA E FIXAÇÃO ----------
@@ -186,7 +227,7 @@ async def painel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     status = "🟢 Ligado" if dados["ativo"] else "🔴 Pausado"
     fixar_status = "📌 Sim" if dados.get("fixar", True) else "Não"
     texto = (
-        f"<b>Painel de Divulgação</b>\n\n"
+        f"<b>Painel de Divulgação (Nuvem Gist)</b>\n\n"
         f"Status: {status}\n"
         f"Intervalo: {dados['intervalo']} min\n"
         f"Fixar ao enviar: {fixar_status}\n"
@@ -202,9 +243,24 @@ async def painel(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"/fixar - Ativar ou desativar fixação automática\n"
         f"/ligar - Iniciar envios alternados\n"
         f"/pausar - Pausar envios\n"
-        f"/testar - Disparar a próxima mensagem agora"
+        f"/testar - Disparar a próxima mensagem agora\n"
+        f"/sincronizar - Recarregar dados direto do Gist"
     )
     await update.message.reply_text(texto, parse_mode=ParseMode.HTML)
+
+
+async def sincronizar_gist(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    dados = carregar_dados(forcar_remoto=True)
+    if dados["ativo"] and context.job_queue:
+        agendar_disparos(context.job_queue, dados["intervalo"])
+    elif context.job_queue:
+        for job in context.job_queue.get_jobs_by_name("disparo_auto"):
+            job.schedule_removal()
+
+    await update.message.reply_text(
+        f"🔄 Sincronizado com o Gist!\n"
+        f"Mensagens: {len(dados['mensagens'])} | Destinos: {len(dados['destinos'])}"
+    )
 
 
 async def alternar_fixar(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -289,7 +345,7 @@ async def receber_botao_link(update: Update, context: ContextTypes.DEFAULT_TYPE)
     context.user_data.clear()
 
     await update.message.reply_text(
-        f"✅ Mensagem #{len(dados['mensagens'])} salva com sucesso!\n"
+        f"✅ Mensagem #{len(dados['mensagens'])} salva na nuvem!\n"
         f"Use /testar para conferir ou /ligar para iniciar a rotação."
     )
     return ConversationHandler.END
@@ -449,15 +505,17 @@ def main():
     app.add_handler(CommandHandler("ligar", ligar, filters=somente_admin))
     app.add_handler(CommandHandler("pausar", pausar, filters=somente_admin))
     app.add_handler(CommandHandler("testar", testar, filters=somente_admin))
+    app.add_handler(CommandHandler("sincronizar", sincronizar_gist, filters=somente_admin))
 
     app.add_handler(ChatMemberHandler(detectar_grupo_ou_canal, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(CommandHandler("vincular", vincular_manual))
 
-    dados = carregar_dados()
+    # Carrega os dados do Gist ao iniciar e retoma os disparos se estava ligado
+    dados = carregar_dados(forcar_remoto=True)
     if dados["ativo"] and app.job_queue:
         agendar_disparos(app.job_queue, dados["intervalo"])
 
-    logging.info("Bot iniciado com sucesso...")
+    logging.info("Bot iniciado e conectado ao GitHub Gist...")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
