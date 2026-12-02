@@ -35,13 +35,16 @@ FOTO, TEXTO, BOTAO_TEXTO, BOTAO_LINK = range(4)
 def carregar_dados() -> dict:
     if os.path.exists(ARQUIVO_DADOS):
         with open(ARQUIVO_DADOS, "r", encoding="utf-8") as f:
-            return json.load(f)
+            dados = json.load(f)
+            dados.setdefault("fixar", True)
+            return dados
     return {
         "mensagens": [],
         "destinos": {},
         "indice": 0,
         "intervalo": 60,
         "ativo": False,
+        "fixar": True,
     }
 
 
@@ -108,7 +111,7 @@ async def vincular_manual(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("✅ Grupo vinculado para receber os disparos.")
 
 
-# ---------- MOTOR DE DISPARO E ALTERNÂNCIA ----------
+# ---------- MOTOR DE DISPARO, ALTERNÂNCIA E FIXAÇÃO ----------
 
 async def enviar_proxima_mensagem(context: ContextTypes.DEFAULT_TYPE):
     dados = carregar_dados()
@@ -120,6 +123,7 @@ async def enviar_proxima_mensagem(context: ContextTypes.DEFAULT_TYPE):
 
     indice = dados["indice"] % len(mensagens)
     msg = mensagens[indice]
+    deve_fixar = dados.get("fixar", True)
 
     teclado = InlineKeyboardMarkup([
         [InlineKeyboardButton(text=msg["btn_texto"], url=msg["btn_link"])]
@@ -129,7 +133,7 @@ async def enviar_proxima_mensagem(context: ContextTypes.DEFAULT_TYPE):
         try:
             chat_id = int(chat_id_str)
             if msg["foto"]:
-                await context.bot.send_photo(
+                enviada = await context.bot.send_photo(
                     chat_id=chat_id,
                     photo=msg["foto"],
                     caption=msg["texto"],
@@ -137,12 +141,25 @@ async def enviar_proxima_mensagem(context: ContextTypes.DEFAULT_TYPE):
                     reply_markup=teclado,
                 )
             else:
-                await context.bot.send_message(
+                enviada = await context.bot.send_message(
                     chat_id=chat_id,
                     text=msg["texto"],
                     parse_mode=ParseMode.HTML,
                     reply_markup=teclado,
                 )
+
+            if deve_fixar:
+                try:
+                    await context.bot.pin_chat_message(
+                        chat_id=chat_id,
+                        message_id=enviada.message_id,
+                        disable_notification=True,
+                    )
+                except Exception as pin_err:
+                    logging.warning(
+                        f"Enviado em {nome} ({chat_id_str}), mas sem permissão para fixar: {pin_err}"
+                    )
+
         except Exception as e:
             logging.error(f"Erro ao enviar para {nome} ({chat_id_str}): {e}")
 
@@ -167,10 +184,12 @@ def agendar_disparos(job_queue, minutos: int):
 async def painel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     dados = carregar_dados()
     status = "🟢 Ligado" if dados["ativo"] else "🔴 Pausado"
+    fixar_status = "📌 Sim" if dados.get("fixar", True) else "Não"
     texto = (
         f"<b>Painel de Divulgação</b>\n\n"
         f"Status: {status}\n"
         f"Intervalo: {dados['intervalo']} min\n"
+        f"Fixar ao enviar: {fixar_status}\n"
         f"Mensagens salvas: {len(dados['mensagens'])}\n"
         f"Grupos/Canais ativos: {len(dados['destinos'])}\n\n"
         f"<b>Comandos:</b>\n"
@@ -180,11 +199,24 @@ async def painel(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"/destinos - Ver grupos/canais identificados\n"
         f"/rem_destino ID - Remover um grupo/canal\n"
         f"/intervalo 30 - Definir intervalo em minutos\n"
+        f"/fixar - Ativar ou desativar fixação automática\n"
         f"/ligar - Iniciar envios alternados\n"
         f"/pausar - Pausar envios\n"
         f"/testar - Disparar a próxima mensagem agora"
     )
     await update.message.reply_text(texto, parse_mode=ParseMode.HTML)
+
+
+async def alternar_fixar(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    dados = carregar_dados()
+    novo_estado = not dados.get("fixar", True)
+    dados["fixar"] = novo_estado
+    salvar_dados(dados)
+
+    if novo_estado:
+        await update.message.reply_text("📌 Fixação automática <b>ativada</b>.", parse_mode=ParseMode.HTML)
+    else:
+        await update.message.reply_text("📌 Fixação automática <b>desativada</b>.", parse_mode=ParseMode.HTML)
 
 
 async def iniciar_nova(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -385,7 +417,7 @@ async def testar(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     await enviar_proxima_mensagem(context)
-    await update.message.reply_text("🚀 Disparo de teste enviado para todos os destinos!")
+    await update.message.reply_text("🚀 Disparo de teste enviado e fixado nos destinos!")
 
 
 def main():
@@ -413,6 +445,7 @@ def main():
     app.add_handler(CommandHandler("destinos", listar_destinos, filters=somente_admin))
     app.add_handler(CommandHandler("rem_destino", remover_destino, filters=somente_admin))
     app.add_handler(CommandHandler("intervalo", definir_intervalo, filters=somente_admin))
+    app.add_handler(CommandHandler("fixar", alternar_fixar, filters=somente_admin))
     app.add_handler(CommandHandler("ligar", ligar, filters=somente_admin))
     app.add_handler(CommandHandler("pausar", pausar, filters=somente_admin))
     app.add_handler(CommandHandler("testar", testar, filters=somente_admin))
